@@ -346,7 +346,7 @@ actor GitHubClient {
         switch source {
         case .reviews:
             let found: Searches = try await graphQL(Self.reviewsQuery, ["direct": queries[.needsReview]!, "team": queries[.teamReview]!])
-            let direct = found["direct"], team = found["team"]
+            let direct = found["direct"]?.open, team = found["team"]?.open
             // Search lags behind a review you just left, so drop those here too. Asked again, you show as requested.
             func unreviewed(_ search: GraphQLResponse.Search?) -> (pulls: [PullRequest], total: Int) {
                 let all = search?.pulls ?? []
@@ -362,7 +362,7 @@ actor GitHubClient {
                              totals: [.needsReview: mine.total, .teamReview: teams.total])
         case .yours:
             let found: Searches = try await graphQL(Self.mineQuery, ["q": queries[.waiting]!])
-            let open = found["mine"]?.pulls ?? []
+            let open = found["mine"]?.open.pulls ?? []
             var sections: [PullSection: [PullRequest]] = [.drafts: [], .waiting: [], .needsAction: [], .readyToMerge: []]
             // Optional checks shouldn't hold your pull requests back, so find out which ones are required.
             // Best effort: without it, every check counts.
@@ -378,9 +378,9 @@ actor GitHubClient {
                 return PullInbox(sections: [.contributing: [], .reReview: []], totals: [.contributing: 0, .reReview: 0])
             }
             let found: Searches = try await graphQL(Self.contributingQuery, ["q": queries[.contributing]!, "r": queries[.reReview]!])
-            let pulls = (found["contributing"]?.pulls(commitsBy: viewer) ?? []).filter { $0.yourCommits > 0 }
+            let pulls = (found["contributing"]?.open.pulls(commitsBy: viewer) ?? []).filter { $0.yourCommits > 0 }
             // The ones you reviewed that have moved on since, and nobody has asked you to look again.
-            let again = (found["reviewed"]?.pulls ?? []).filter(\.needsReReview)
+            let again = (found["reviewed"]?.open.pulls ?? []).filter(\.needsReReview)
             return PullInbox(sections: [.contributing: pulls, .reReview: again],
                              totals: [.contributing: pulls.count, .reReview: again.count])
         case .merged:
@@ -724,7 +724,7 @@ actor GitHubClient {
 
     private static let pullFragment = """
     fragment pr on PullRequest {
-      id number title url isDraft updatedAt reviewDecision mergeable mergeStateStatus isInMergeQueue headRefOid
+      id number title url state isDraft updatedAt reviewDecision mergeable mergeStateStatus isInMergeQueue headRefOid
       baseRefName headRefName
       author { login avatarUrl }
       repository { nameWithOwner defaultBranchRef { name } }
@@ -756,6 +756,13 @@ actor GitHubClient {
 
             var pulls: [PullRequest] { nodes.compactMap { $0?.pullRequest } }
 
+            // Search can lag behind merges and closes for many minutes, still finding them for "is:open", so
+            // check each one's own state.
+            var open: Search {
+                let kept = nodes.filter { $0?.state.map { $0 == "OPEN" } ?? true }
+                return Search(issueCount: max(0, issueCount - (nodes.count - kept.count)), nodes: kept)
+            }
+
             // With how many of each one's latest commits `viewer` wrote or co-wrote.
             func pulls(commitsBy viewer: String) -> [PullRequest] {
                 nodes.compactMap { node in
@@ -773,6 +780,7 @@ actor GitHubClient {
             let number: Int?
             let title: String?
             let url: URL?
+            let state: String?
             let isDraft: Bool?
             let updatedAt: Date?
             let reviewDecision: String?
